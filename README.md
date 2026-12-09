@@ -1,4 +1,4 @@
-# LimbusMatters 1.1™
+# LimbusMatters 1.2™
 
 **A Limbus progress tracker for Windower 4 (Final Fantasy XI).**
 
@@ -15,7 +15,7 @@ LimbusMatters™ helps you keep track of your progress through **Temenos** and *
 
 ## Screenshots
 
-![LimbusMatters Display](screenshots/preview.png)
+![LimbusMatters Display](screenshots/preview.png)git
 
 ## Command
 

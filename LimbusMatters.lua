@@ -29,7 +29,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 _addon.name = 'LimbusMatters'
 _addon.author = 'Staticvoid'
-_addon.version = '1.1'
+_addon.version = '1.2'
 _addon.commands = {'LimbusMatters','lm'}
 
 
@@ -85,7 +85,7 @@ local defaults = {
 }
 local settings
 local loaded_character = nil
-local toggle_sound
+
 local climbs = {}
 local function load_character_settings()
 
@@ -120,7 +120,6 @@ local function load_character_settings()
     loaded_character = player.name
 
     config.save(settings)
-    toggle_sound = settings.toggle_sound
 
     climbs.Temenos = tonumber(settings.temenos_climbs) or 0
     climbs.Apollyon = tonumber(settings.apollyon_climbs) or 0
@@ -319,13 +318,30 @@ local display_settings = {
 local display = texts.new('', display_settings)
 display:hide()
 
-local GREEN = '\\cs(0,255,0)'
+local GREEN = '\\cs(15,235,15)'
 local GRAY  = '\\cs(110,110,110)'
 local AZURE = '\\cs(40,75,235)'
 local SILVER = '\\cs(192,192,192)'
 local MINT = '\\cs(0,223,255)'
 local RESET = '\\cr'
-
+local logo = ''
+local logo_position = -5
+local logo_width = 6
+local logo_interval = 0.05
+local last_logo_update = 0
+local logo_letters = {
+    'L','i','m','b','u','s',
+    'M','a','t','t','e','r','s','™'
+}
+local logo_colors = {
+    {112, 191, 255},
+    {101, 255, 223},
+    {181, 250, 255},
+    {255, 255, 255},
+    {255, 194, 232},
+    {196, 181, 255},
+    {112, 191, 255},
+}
 local function get_player_shard_id()
     local player = windower.ffxi.get_mob_by_target('me')
     if player.name == 'Targaryan' then return 10006 end
@@ -387,13 +403,57 @@ local function get_temp_items()
     return owned
 end
 
+local function update_logo()
+
+    local parts = {}
+
+    for i, letter in ipairs(logo_letters) do
+
+        local position = (logo_position - i) / logo_width
+        local r, g, b = unpack(logo_colors[1])
+
+        if position >= -1 and position <= 1 then
+
+            local gradient = (position + 1) / 2
+            local index = gradient * (#logo_colors - 1) + 1
+
+            local lower = math.floor(index)
+            local upper = math.min(lower + 1, #logo_colors)
+            local blend = index - lower
+
+            local c1 = logo_colors[lower]
+            local c2 = logo_colors[upper]
+
+            r = math.floor(c1[1] + (c2[1] - c1[1]) * blend)
+            g = math.floor(c1[2] + (c2[2] - c1[2]) * blend)
+            b = math.floor(c1[3] + (c2[3] - c1[3]) * blend)
+        end
+
+        parts[#parts + 1] = string.format(
+            '\\cs(%d,%d,%d)%s', r, g, b, letter
+        )
+    end
+
+    logo = table.concat(parts) .. RESET
+
+    logo_position = logo_position + 0.4
+
+    if logo_position > #logo_letters + logo_width then
+        logo_position = -logo_width
+    end
+end
+
 local function build_display(area)
 
     if not area or not limbus_data[area] then
         return ''
     end
 
-    local lines = {'   ' .. area:upper() .. ' DATA','  Climbs: ' .. (climbs[area] or 0) .. '/5'}
+    local lines = {
+        '  ' .. logo,
+        ' ' .. area:upper() .. ' DATA',
+        '  Climbs: ' .. (climbs[area] or 0) .. '/5'
+    }
     local column_names = area == 'Temenos' and {'N', 'W', 'E', 'C'} or {'NW', 'SW', 'NE', 'SE'}
     local COLUMN_WIDTH, COLUMN_GAP = 3, ' '
     local owned = get_temp_items()
@@ -538,12 +598,7 @@ local info = windower.ffxi.get_info()
 if info then
     current_area = get_area(info.zone)
 end
---[[
-if current_area then
-    update_display()
-    start_floor_flicker()
-end
-]]
+
 local JST_OFFSET = 9 * 60 * 60
 local WEEK_SECONDS = 7 * 24 * 60 * 60
 
@@ -559,7 +614,7 @@ local MATTER_IDS = {
     Temenos = 9999,
     Apollyon = 10000,
 }
--- Recycle
+
 local function get_item_count(area, shard)
     local item_id
     if shard then item_id = shard else item_id = MATTER_IDS[area] end -- if we have a second argument we want to count shards otherwise count matters
@@ -612,6 +667,8 @@ local function record_matter(area, count)
         history[week] = {
             temenos = 0,
             apollyon = 0,
+            temenos_climbs = 0,
+            apollyon_climbs = 0,
         }
     end
 
@@ -619,13 +676,14 @@ local function record_matter(area, count)
 
     history[week][key] =
         (tonumber(history[week][key]) or 0) + count
-
+    history[week][key .. '_climbs'] = climbs[area] or 0
     config.save(settings)
 
     windower.add_to_chat(207,
         (area == 'Temenos' and 'Alabaster' or 'Murky') ..
         ' Matter weekly total: ' ..
-        history[week][key] .. ' \nTotal held: ' .. get_item_count(area)
+        history[week][key] .. '/' .. history[week][key .. '_climbs'] ..
+        ' \nTotal held: ' .. get_item_count(area)
     )
 end
 
@@ -653,12 +711,18 @@ local function show_matter_history()
 
         local entry = history[week]
 
+        local temenos = (tonumber(entry.temenos) or 0) .. '/' ..
+            (tonumber(entry.temenos_climbs) or '5')
+
+        local apollyon = (tonumber(entry.apollyon) or 0) .. '/' ..
+            (tonumber(entry.apollyon_climbs) or '5')
+
         windower.add_to_chat(207,
             string.format(
-                '%-14s  %-11d %d',
+                '%-14s  %-11s %s',
                 tostring(week),
-                tonumber(entry.temenos) or 0,
-                tonumber(entry.apollyon) or 0
+                temenos,
+                apollyon
             )
         )
     end
@@ -737,7 +801,9 @@ local function begin_chest_check()
                 record_matter(area, matter_after - matter_before)
             else
                 log('No matter...')
-                windower.play_sound(it_dont_matter)
+                if settings.toggle_sound then
+                    windower.play_sound(it_dont_matter)
+                end
             end
         end
 
@@ -782,7 +848,7 @@ windower.register_event('add item', function(bag, index, id, count)
     if reset_check and current_floor then
         reset_check = false
 
-        if toggle_sound then
+        if settings.toggle_sound then
             windower.play_sound(check_sound)
         end
 
@@ -838,6 +904,8 @@ windower.register_event('outgoing chunk', function(id, data, modified, injected,
         if chest then
             last_interacted_chest = chest
             last_interacted_area = current_area
+            reset_check = true
+            check_icon:hide()
             begin_chest_check()
         end
     end
@@ -899,13 +967,24 @@ windower.register_event('incoming chunk', function(id, data, modified, injected,
 
     local setting_key = current_area == 'Temenos' and 'temenos_message_id' or 'apollyon_message_id'
     local new_climbs = 5 - remaining
-
     -- If its our known MSG ID process them shitz.
     if msg_id == expected_id then
         check_weekly_reset()
         climbs[current_area] = new_climbs
         settings[current_area == 'Temenos' and 'temenos_climbs' or 'apollyon_climbs'] = new_climbs
         settings.climb_week = get_climb_week()
+
+        -- Preserve weekly climb count for Matter history.
+        local week = os.date('!%Y-%m-%d', settings.climb_week + 9 * 3600)
+
+        settings.matter_history = settings.matter_history or {}
+        settings.matter_history[week] = settings.matter_history[week] or {
+            temenos = 0,
+            apollyon = 0,
+        }
+
+        settings.matter_history[week][current_area:lower() .. '_climbs'] = new_climbs
+
         config.save(settings)
         update_display()
         windower.add_to_chat(207,current_area .. ' climbs: ' ..new_climbs .. '/5')
@@ -940,6 +1019,7 @@ end)
 -- Sleep outside of Limbii.
 local time_change_event = nil
 local status_change_event = nil
+local logo_event = nil
 
 local function register_limbus_events()
 
@@ -966,18 +1046,60 @@ local function register_limbus_events()
             end
         end)
     end
+
+    if not logo_event then
+
+        logo_position = -logo_width
+        last_logo_update = os.clock()
+        update_logo()
+
+        logo_event = windower.register_event('prerender', function()
+
+            local now = os.clock()
+
+            if now - last_logo_update >= logo_interval then
+                last_logo_update = now
+                update_logo()
+                update_display()
+            end
+        end)
+    end
 end
 
 local function unregister_limbus_events()
+
     if time_change_event then
         windower.unregister_event(time_change_event)
         time_change_event = nil
     end
+
     if status_change_event then
         windower.unregister_event(status_change_event)
         status_change_event = nil
     end
+
+    if logo_event then
+        windower.unregister_event(logo_event)
+        logo_event = nil
+    end
 end
+
+windower.register_event('time change', function()
+
+    if loaded_character then return end
+
+    if load_character_settings() then
+
+        local info = windower.ffxi.get_info()
+        current_area = info and get_area(info.zone) or nil
+
+        if current_area then
+            register_limbus_events()
+        else
+            unregister_limbus_events()
+        end
+    end
+end)
 
 windower.register_event('time change', function()
 
@@ -1013,6 +1135,16 @@ windower.register_event('zone change', function(new_id, old_id)
     end
 end)
 
+local function reseed_random()
+    local player = windower.ffxi.get_player()
+    math.randomseed(os.time() + (player and player.id or 0))
+end
+
+reseed_random()
+math.random()
+math.random()
+math.random()
+
 windower.register_event('login', function()
 
     if not load_character_settings() then
@@ -1028,23 +1160,29 @@ windower.register_event('login', function()
     else
         unregister_limbus_events()
     end
-
+    reseed_random()
+    math.random()
+    math.random()
+    math.random()
 end)
 
 local function random_message()
     local numero = math.random(1,100)
-    if numero < 26 then
+    if numero < 20 then
         log('Did you know ?')
         windower.add_to_chat(207,'You can open the same chest you last opened if you got 5K from it without upsettings your chest order tracking since repeat opens are ignored by tracking.')
-    elseif numero < 51 then
+    elseif numero < 40 then
         log('Did you know ?')
         windower.add_to_chat(207,'The silver indicator points to the next chest to open as per tracking; The gold indicator points to the last chest to yield 5k.')
-    elseif numero < 76 then
+    elseif numero < 60 then
         log('Did you know ?')
         windower.add_to_chat(207,'You can display your Matter history and count any time with "//lm matter" ')
+    elseif numero <= 80 then
+        log('Did you know ?')
+        windower.add_to_chat(207,'If you can see "Code" on your Data display it indicates you have not opened a chest with the Code that was picked up that week; 2 codes may be used in a single week if one was carried over from a previous week.')
     elseif numero <= 100 then
         log('Did you know ?')
-        windower.add_to_chat(207,'If you can see "Code" on your Data display it indicates you have not opened a chest with a Code for that week.')
+        windower.add_to_chat(207,'You can synchronize all characters\' chest tracking with a single //lm sync command from the character you want all others to copy.')
     end
 end
 windower.register_event('load', function()
@@ -1099,5 +1237,9 @@ local cmd = args[1]:lower()
         windower.send_command('lua r LimbusMatters')
     elseif cmd:contains('matter') or cmd == 'history' then
         show_matter_history()
+    elseif cmd:contains('sound') or cmd == 'ts' then
+        settings.toggle_sound = not settings.toggle_sound
+        config.save(settings)
+        if settings.toggle_sound then log('Sound ON.') else log('Sound OFF.') end
     end
 end)
