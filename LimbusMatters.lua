@@ -647,7 +647,7 @@ local function get_item_count(area, shard)
     return total
 end
 
-local function record_matter(area, count)
+local function record_matter(area, count, held)
     if not MATTER_IDS[area] then
         return
     end
@@ -683,7 +683,7 @@ local function record_matter(area, count)
         (area == 'Temenos' and 'Alabaster' or 'Murky') ..
         ' Matter weekly total: ' ..
         history[week][key] .. '/' .. history[week][key .. '_climbs'] ..
-        ' \nTotal held: ' .. get_item_count(area)
+        ' \nTotal held: ' .. (held or 'waiting for inventory')
     )
 end
 
@@ -780,6 +780,63 @@ local function check_weekly_reset()
     return false
 end
 
+-- The receipt and the inventory delta describe the same reward. Use the
+-- higher count, never their sum. Only a matching local receipt is evidence.
+local MATTER_WAIT = 45
+local matter_receipts = {
+    Temenos = 'Obtained: Fistful of alabaster matter.',
+    Apollyon = 'Obtained: Fistful of murky matter.',
+}
+local pending_matter, credited_receipt
+
+local function sample_matter(check)
+    local held = get_item_count(check.area)
+    local seen = math.max(held, check.receipt and check.initial + 1 or 0)
+    if seen > check.count then
+        local gained = seen - check.count
+        check.count = seen
+        -- If another chest opens before the bag catches up, carry forward
+        -- the credited baseline so that the old gain cannot count again.
+        credited_receipt = held < seen and check or nil
+        record_matter(check.area, gained, held >= seen and held or nil)
+    elseif credited_receipt and held >= credited_receipt.count then
+        credited_receipt = nil
+    end
+end
+
+local function check_matter(check)
+    if pending_matter ~= check or current_area ~= check.area then return end
+    sample_matter(check)
+    if check.pending > 0 then return end
+    if check.count > check.initial then
+        pending_matter = nil
+        return
+    end
+
+    -- A slow bag can update well after the last six-second check. Back
+    -- off between reads and never run two retry chains for the same chest.
+    local remaining = check.until_time - os.time()
+    if remaining <= 0 then
+        pending_matter = nil
+        log('No matter...')
+        if settings.toggle_sound then windower.play_sound(it_dont_matter) end
+    elseif not check.scheduled then
+        check.scheduled = true
+        local delay = math.min(remaining, check.delay)
+        check.delay = math.min(12, check.delay * 2)
+        coroutine.schedule(function()
+            check.scheduled = false
+            check_matter(check)
+        end, delay)
+    end
+end
+
+local function finish_matter()
+    local check = pending_matter
+    pending_matter = nil
+    if check and check.area == current_area then sample_matter(check) end
+end
+
 local function begin_chest_check()
 
     chest_check_until = os.time() + 5
@@ -788,25 +845,27 @@ local function begin_chest_check()
 
     if not area then return end
     local shard_id = get_player_shard_id()
-    local matter_before, shards_before = get_item_count(area), get_item_count(nil,shard_id)
+    local shards_before = get_item_count(nil,shard_id)
+    if pending_matter and pending_matter.chest ~= chest then finish_matter() end
+    if not pending_matter then
+        local initial = get_item_count(area)
+        if credited_receipt and credited_receipt.area == area
+            and os.time() < credited_receipt.until_time then
+            initial = math.max(initial, credited_receipt.count)
+        end
+        pending_matter = {area=area, chest=chest, initial=initial, count=initial, pending=0, delay=3}
+    end
+    local check = pending_matter
+    check.until_time = os.time() + MATTER_WAIT
+    check.pending = check.pending + 1
 
     coroutine.schedule(function()
 
-        if current_area ~= area then return end
+        if current_area ~= area or pending_matter ~= check then return end
+        check.pending = check.pending - 1
+        check_matter(check)
 
-        local matter_after, shards_after = get_item_count(area), get_item_count(nil,shard_id)
-
-        if matter_before and matter_after then
-            if matter_after > matter_before then
-                record_matter(area, matter_after - matter_before)
-            else
-                log('No matter...')
-                if settings.toggle_sound then
-                    windower.play_sound(it_dont_matter)
-                end
-            end
-        end
-
+        local shards_after = get_item_count(nil,shard_id)
         if shards_before and shards_after and shards_after - shards_before >= 2 and chest then
             record_last_5k(area, chest)
         end
@@ -814,7 +873,26 @@ local function begin_chest_check()
     end, 6)
 end
 
+-- Chat can precede the bag by many seconds. Keep the six-second read for
+-- the climb count, but wake a pending retry immediately on late evidence.
+windower.register_event('incoming text', function(original, _, mode, _, blocked)
+    local check = pending_matter
+    if not check or blocked or check.receipt or not original
+        or not original:find('Obtained:', 1, true) then return end
+    local channel = type(mode) == 'number' and mode % 256
+    if not channel or channel <= 15 or (channel >= 211 and channel <= 222) then return end
+    if original:strip_colors():match('^%s*(.-)%s*$') ~= matter_receipts[check.area] then return end
+    check.receipt = true
+    if check.pending == 0 then check_matter(check) end
+end)
+
 windower.register_event('add item', function(bag, index, id, count)
+
+    local check = pending_matter
+    if check and check.pending == 0 and bag == 0 and id == MATTER_IDS[check.area] then
+        -- Recount across bags. The event's count may describe a whole stack.
+        check_matter(check)
+    end
 
     if not current_area or bag ~= 3 then -- If not in one of the Limbii AND dealing with Temp. Item skip processing
         return
@@ -1119,6 +1197,8 @@ windower.register_event('time change', function()
 end)
 
 windower.register_event('zone change', function(new_id, old_id)
+    finish_matter()
+    credited_receipt = nil
     current_area = get_area(new_id)
     current_floor = nil
     if current_area then
@@ -1140,12 +1220,17 @@ local function reseed_random()
     math.randomseed(os.time() + (player and player.id or 0))
 end
 
+windower.register_event('logout', function()
+    pending_matter, credited_receipt = nil, nil
+end)
+
 reseed_random()
 math.random()
 math.random()
 math.random()
 
 windower.register_event('login', function()
+    pending_matter, credited_receipt = nil, nil
 
     if not load_character_settings() then
         return
