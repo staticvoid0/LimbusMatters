@@ -58,6 +58,8 @@ check_icon:fit(false)
 
 local defaults = {
     toggle_sound = true,
+    full_alert = true,
+    gauge_trial = true,
     temenos_climbs = 0,
     apollyon_climbs = 0,
     climb_week = 0,
@@ -231,6 +233,7 @@ local limbus_data = {
 
 
 local check_sound = windower.addon_path .. 'data/check.wav'
+local full_sound = windower.addon_path .. 'data/full.wav'
 local it_dont_matter = windower.addon_path .. 'data/faa.wav'
 local reset_check = false
 local current_area = nil
@@ -238,7 +241,15 @@ local current_floor = nil
 local last_interacted_chest = nil
 local last_interacted_area = nil
 local floor_flicker = true
+local floors = require('lm_floors').new(limbus_data)
+local receipts = require('lm_receipts').new()
+local group_enabled = true
+local Gauges = require('lm_gauges')
+local gauges = Gauges.new()
 
+local function bars_enabled()
+    return settings and settings.gauge_trial ~= false
+end
 
 local function add_table_entry(zone, entry)
     local t = settings.limbus_chest_order[zone]
@@ -359,31 +370,18 @@ local function get_area(zone)
     return nil
 end
 
+-- Rank 1 records the last opening, including openings made with a Code.
+-- Older ranks may come from the defaults if tracking started mid-rotation.
+local next_after = {
+    Temenos = {N4='W4', W4='E4', E4='C3', C3='N4'},
+    Apollyon = {NW5='SW4', SW4='NE5', NE5='SE4', SE4='NW5'},
+}
 local function get_next_chest(area)
-
-    if not area then
-        return nil
+    local order = area and settings.limbus_chest_order[area:lower()]
+    if not order or not next_after[area] then return end
+    for chest, rank in pairs(order) do
+        if tonumber(rank) == 1 then return next_after[area][chest] end
     end
-
-    local order = settings.limbus_chest_order[area:lower()]
-
-    if not order then
-        return nil
-    end
-
-    local next_chest
-    local highest_rank = 0
-
-    for name, rank in pairs(order) do
-        rank = tonumber(rank)
-
-        if rank and rank > highest_rank then
-            highest_rank = rank
-            next_chest = name
-        end
-    end
-
-    return next_chest
 end
 
 local function get_temp_items()
@@ -391,7 +389,7 @@ local function get_temp_items()
     local items = windower.ffxi.get_items(3)
 
     if not items then
-        return owned
+        return nil
     end
 
     for _, item in pairs(items) do
@@ -400,7 +398,150 @@ local function get_temp_items()
         end
     end
 
+    if group_enabled and next(floors.events) then
+        floors:apply_events(owned)
+    end
     return owned
+end
+
+-- Throttle idle checks. Process item events and the confirmation exchange
+-- immediately, even on clients with a low background frame rate.
+local function poll_floors()
+    if not group_enabled or not current_area then return end
+    local now = os.time()
+    if floors.area ~= current_area then floors:reset(current_area) end
+    if now < floors.next_tick then return end
+    local player = windower.ffxi.get_player()
+    if not player or not player.name or player.name == '' or not settings then return end
+    local was_ready = floors.status and floors.status.ready
+    floors.next_tick = now + 1
+    local alerts = settings.full_alert ~= false
+    local finished = floors:tick(now, player, windower.ffxi.get_party(),
+        current_floor, get_temp_items(), windower.send_ipc_message, alerts and settings.toggle_sound)
+    local provisional, reason
+    if bars_enabled() then
+        provisional, reason = gauges:update(floors, now)
+        if gauges.floor and not gauges.ko and not gauges.done and player.vitals and player.vitals.hp == 0 then
+            gauges:sample(255, false, now)
+        end
+    end
+    floors:advisory(provisional, reason)
+    if floors.grouped then
+        if not (floors.status and floors.status.ready) then
+            check_icon:hide()
+        elseif not was_ready then
+            check_icon:show()
+        end
+    end
+    local full = floors.full
+    if full and full.notify and alerts then
+        local chest = get_next_chest(current_area)
+        local hint = chest and (' Recommended chest: ' .. chest .. '.') or ''
+        windower.add_to_chat(207, ('[LimbusMatters] ALL DATA COMPLETE! (%d/%d)%s Go get your loot!'):format(
+            full.count, full.total, hint))
+        if full.chime and settings.toggle_sound then windower.play_sound(full_sound) end
+    end
+    if finished then
+        if floors.coordinator then
+            windower.add_to_chat(207, ('[LimbusMatters] %s Data %d/%d - ALL READY!'):format(
+                finished.floor, finished.count, finished.total))
+        end
+        if settings.toggle_sound then
+            if finished.chime_delay then
+                local announced, id = floors.announced, finished.id
+                coroutine.schedule(function()
+                    if group_enabled and settings.toggle_sound and floors.announced == announced and announced[id] then
+                        windower.play_sound(check_sound)
+                    end
+                end, finished.chime_delay)
+            else
+                windower.play_sound(check_sound)
+            end
+        end
+    end
+end
+
+local function floor_item_changed(id, present)
+    if not group_enabled then return end
+    if floors.area ~= current_area then floors:reset(current_area) end
+    if not present and id == floors.floor then gauges = Gauges.new() end
+    floors:item_event(id, present)
+    poll_floors()
+end
+
+local GOLD = '\\cs(255,215,0)'
+local CORAL = '\\cs(255,125,110)'
+local function add_floor_status(lines)
+    local s = floors.status
+    if not group_enabled or not s then return end
+    local color = s.ready and GREEN or (#s.unknown > 0 and CORAL or GOLD)
+    lines[#lines+1] = color .. ('%s Data %d/%d'):format(s.floor, s.count, s.total) .. RESET
+    if s.ready then
+        lines[#lines+1] = GREEN .. '  ALL READY!' .. RESET
+    elseif s.provisional then
+        lines[#lines+1] = GOLD .. 'Bars complete' .. RESET
+        lines[#lines+1] = GOLD .. 'Data pending' .. RESET
+    elseif s.count == s.total then
+        lines[#lines+1] = SILVER .. 'Confirming...' .. RESET
+    else
+        -- Keep the small-client HUD compact. //lm status lists everyone.
+        local limit = (#s.missing > 0 and #s.unknown > 0) and 1 or 3
+        local function add_names(label, names, tint)
+            if #names == 0 then return end
+            if #names > limit then
+                lines[#lines+1] = tint .. label .. ': ' .. #names .. RESET
+            else
+                lines[#lines+1] = tint .. label .. ':' .. RESET
+                for _, name in ipairs(names) do
+                    lines[#lines+1] = tint .. ' ' .. name .. RESET
+                end
+            end
+        end
+        add_names('Missing', s.missing, GOLD)
+        add_names('Unknown', s.unknown, CORAL)
+    end
+end
+
+local function full_count(s)
+    return ('Full Data: %d/%d'):format(s.count, s.total)
+end
+
+local function add_full_status(lines, chest)
+    local s = floors.full
+    if not group_enabled or not s then return end
+    local color = s.ready and GREEN or (#s.unknown > 0 and CORAL or GOLD)
+    lines[#lines+1] = color .. full_count(s) .. RESET
+    if s.ready then
+        if chest then lines[#lines+1] = GREEN .. '  Chest: ' .. chest .. RESET end
+    elseif s.count == s.total then
+        lines[#lines+1] = SILVER .. 'Confirming...' .. RESET
+    elseif #s.unknown > 0 then
+        local who = #s.unknown == 1 and s.unknown[1] or tostring(#s.unknown)
+        lines[#lines+1] = CORAL .. 'Unknown: ' .. who .. RESET
+    elseif #s.missing == 1 then
+        local entry = s.missing[1]
+        local labels = floors:missing_labels(entry)
+        local detail = labels[1] .. (#labels > 1 and (' +' .. (#labels-1)) or '')
+        lines[#lines+1] = GOLD .. 'Missing:' .. RESET
+        lines[#lines+1] = GOLD .. entry.name .. ' (' .. detail .. ')' .. RESET
+    end
+end
+
+local function log_collection(details)
+    local s = floors.full
+    if not s then return end
+    local chest = s.ready and get_next_chest(current_area)
+    local hint = chest and (' - Recommended chest: ' .. chest) or ''
+    if not s.ready and s.count == s.total then hint = ' - Confirming...' end
+    log(full_count(s) .. hint)
+    if #s.unknown > 0 then log('Full Data unknown: ' .. table.concat(s.unknown, ', ')) end
+    if details or #s.missing <= 2 then
+        for _, entry in ipairs(s.missing) do
+            log(entry.name .. ' missing: ' .. table.concat(floors:missing_labels(entry), ', '))
+        end
+    else
+        log('Use //lm full to list all missing floors by character.')
+    end
 end
 
 local function update_logo()
@@ -456,7 +597,7 @@ local function build_display(area)
     }
     local column_names = area == 'Temenos' and {'N', 'W', 'E', 'C'} or {'NW', 'SW', 'NE', 'SE'}
     local COLUMN_WIDTH, COLUMN_GAP = 3, ' '
-    local owned = get_temp_items()
+    local owned = get_temp_items() or {}
     local code_id = area == 'Temenos' and 10044 or 10045
     local columns = {}
 
@@ -516,15 +657,17 @@ local function build_display(area)
 
             elseif floor then
 
-                local has_data = owned[floor.id] == true
                 local color = GRAY
-
-                if has_data then
+                if group_enabled and (floors.grouped or not floors.me) then
+                    local state = floors.grid[floor.id]
+                    if state == 'ready' and owned[floor.id] then color = GREEN
+                    elseif state == 'pending' then color = GOLD end
+                elseif owned[floor.id] then
                     color = GREEN
                 end
 
-                if current_floor == floor.id then
-                    color = floor_flicker and (has_data and GREEN or GRAY) or SILVER
+                if (floors.override or current_floor) == floor.id and not floor_flicker then
+                    color = SILVER
                 end
 
                 local padded_name = string.format('%-' .. COLUMN_WIDTH .. 's', floor.name)
@@ -549,6 +692,8 @@ local function build_display(area)
 
     lines[#lines + 1] = '\\cs(192,192,192)' .. table.concat(silver_indicators, COLUMN_GAP) .. RESET
 
+    add_floor_status(lines)
+    add_full_status(lines, next_chest)
     return table.concat(lines, '\n  ')
 end
 
@@ -572,7 +717,7 @@ local function start_floor_flicker()
     local function tick()
         if not flicker_running then return end
 
-        if current_area and current_floor then
+        if current_area and (floors.override or current_floor) then
             floor_flicker = not floor_flicker
             update_display()
         end
@@ -582,6 +727,80 @@ local function start_floor_flicker()
 
     coroutine.schedule(tick, 0.5)
 end
+
+local has_socket, socket = pcall(require, 'socket')
+local sample_time = has_socket and socket.gettime or os.time
+local function alive()
+    local p = windower.ffxi.get_player()
+    return p and p.name == floors.me and p.vitals and (p.vitals.hp or 0) > 0
+end
+
+local function watch_bar(active, raw, injected, blocked)
+    if not bars_enabled() or not group_enabled or not floors.grouped or injected or blocked then return end
+    local tracker = gauges
+    if not active or active ~= floors.floor or not tracker:matches(floors) then return end
+    if type(raw) ~= 'string' or #raw < 121 then return end
+    local kind = raw:byte(37)
+    local value = (kind == 2 or kind == 3) and raw:byte(61) or 255
+    local token = tracker:sample(value, alive(), sample_time())
+    if not token then return end
+    coroutine.schedule(function()
+        if not bars_enabled() or not group_enabled or gauges ~= tracker or not tracker:matches(floors) then
+            return
+        end
+        local now = os.time()
+        if not tracker:finish(token, alive(), now) then return end
+        local msg = tracker:message(floors)
+        if not msg then return end
+        tracker:receive(floors, msg, now)
+        windower.send_ipc_message(msg)
+        floors.next_tick = 0
+        poll_floors()
+        coroutine.schedule(function()
+            if bars_enabled() and group_enabled and gauges == tracker and tracker:matches(floors)
+                and tracker:message(floors) == msg then
+                windower.send_ipc_message(msg)
+            end
+        end, 1)
+    end, 0.5)
+end
+
+-- Observe the original event before any chat formatting. Keep the
+-- existing receipt, inventory and group confirmation paths independent.
+windower.register_event('incoming chunk', function(kind, raw, _, injected, blocked)
+    if not current_area then return end
+    local active = floors.override or current_floor or (floors.can_infer and floors.floor)
+    if kind == 0x075 then
+        watch_bar(active, raw, injected, blocked)
+        return
+    end
+    if not group_enabled or injected or not floors.grouped or floors.area ~= current_area or not active then return end
+    if blocked or (kind ~= 0x02A and kind ~= 0x01F and kind ~= 0x020) then return end
+    local id = receipts:inspect(kind, raw, current_area, floors.zone, active,
+        packets, windower.ffxi.get_player)
+    if not id or floors.retired[id] or floors.early[id] or floors.received[id] or floors.acquired[id] then return end
+    floors:item_event(id, true, 'assignment')
+    poll_floors()
+    update_display()
+end)
+
+-- Read only the original local receipt. Never match a modified chat line,
+-- another floor, a Code or another character's report. With no match the
+-- normal item events and temporary inventory remain authoritative.
+windower.register_event('incoming text', function(original, _, mode, _, blocked)
+    if not current_area then return end
+    if not group_enabled or not floors.grouped or blocked or type(original) ~= 'string'
+        or not original:find('Obtained temporary item:', 1, true) then return end
+    local channel = type(mode) == 'number' and mode % 256
+    if not channel or channel <= 15 or (channel >= 211 and channel <= 222) then return end
+    local id = floors.override or current_floor or (floors.can_infer and floors.floor)
+    if not id or floors.area ~= current_area or floors.retired[id] or floors.received[id] then return end
+    local line = original:strip_colors():match('^%s*(.-)%s*$')
+    if line ~= floors.zone.receipts[id] then return end
+    floors:item_event(id, true, 'receipt')
+    poll_floors()
+    update_display()
+end)
 
 local function record_last_5k(area, chest)
     if not area or not chest then return end
@@ -829,7 +1048,6 @@ windower.register_event('add item', function(bag, index, id, count)
 
     -- Record Code acquisition for this week
     if is_code then
-
         if id == 10044 then
             settings.temenos_code_obtained = true
 
@@ -843,8 +1061,9 @@ windower.register_event('add item', function(bag, index, id, count)
         return
     end
 
+    floor_item_changed(id, true)
     update_display()
-
+    if group_enabled and (floors.grouped or not floors.me) then return end
     if reset_check and current_floor then
         reset_check = false
 
@@ -865,6 +1084,7 @@ windower.register_event('remove item', function(bag, index, id, count)
     end
 
     if (id >= 9956 and id <= 9998) or id == 10044 or id == 10045 then
+        floor_item_changed(id, false)
         update_display()
     end
 end)
@@ -878,6 +1098,8 @@ windower.register_event('outgoing chunk', function(id, data, modified, injected,
         local packet = packets.parse('outgoing', modified or data)
         local floor_code = packet and packet["_unknown1"]
         if floor_code then
+            gauges = Gauges.new()
+            floors:warp()
             if floor_code == 1 then
                 current_floor = nil
             else
@@ -970,6 +1192,7 @@ windower.register_event('incoming chunk', function(id, data, modified, injected,
     -- If its our known MSG ID process them shitz.
     if msg_id == expected_id then
         check_weekly_reset()
+        if new_climbs > (climbs[current_area] or 0) then floors:climb_confirmed() end
         climbs[current_area] = new_climbs
         settings[current_area == 'Temenos' and 'temenos_climbs' or 'apollyon_climbs'] = new_climbs
         settings.climb_week = get_climb_week()
@@ -1006,6 +1229,7 @@ windower.register_event('incoming chunk', function(id, data, modified, injected,
     windower.add_to_chat(207,'LimbusMatters: ' .. current_area ..' Message ID changed: ' ..expected_id .. ' -> ' .. msg_id)
 
     settings[setting_key] = msg_id
+    if new_climbs > (climbs[current_area] or 0) then floors:climb_confirmed() end
     climbs[current_area] = new_climbs
     settings[current_area == 'Temenos' and 'temenos_climbs' or 'apollyon_climbs'] = new_climbs
     settings.climb_week = get_climb_week()
@@ -1022,6 +1246,7 @@ local status_change_event = nil
 local logo_event = nil
 
 local function register_limbus_events()
+    receipts:prepare(current_area)
 
     if not time_change_event then
         time_change_event = windower.register_event('time change', function()
@@ -1057,6 +1282,7 @@ local function register_limbus_events()
 
             local now = os.clock()
 
+            poll_floors()
             if now - last_logo_update >= logo_interval then
                 last_logo_update = now
                 update_logo()
@@ -1120,6 +1346,7 @@ end)
 
 windower.register_event('zone change', function(new_id, old_id)
     current_area = get_area(new_id)
+    floors:reset(current_area)
     current_floor = nil
     if current_area then
         register_limbus_events()
@@ -1154,6 +1381,8 @@ windower.register_event('login', function()
     local info = windower.ffxi.get_info()
 
     current_area = info and get_area(info.zone) or nil
+    floors:reset(current_area)
+    current_floor = nil
 
     if current_area then
         register_limbus_events()
@@ -1208,6 +1437,19 @@ windower.register_event('load', function()
 end)
 
 windower.register_event('ipc message', function(msg)
+    local handled, urgent
+    if bars_enabled() then
+        handled, urgent = gauges:receive(floors, msg, os.time())
+    end
+    if handled then
+        if urgent then floors.next_tick = 0 end
+        return
+    end
+    handled, urgent = floors:receive(msg, os.time())
+    if handled then
+        if urgent then poll_floors() end
+        return
+    end
     local args = msg:split(' ')
     local cmd = args[1]
     args:remove(1)
@@ -1226,9 +1468,77 @@ windower.register_event('ipc message', function(msg)
 end)
 
 windower.register_event('addon command', function(...)
-local args = {...}
-local cmd = args[1]:lower()
-    if cmd and cmd:contains('sync') then
+    local args = {...}
+    local cmd = (args[1] or 'status'):lower()
+    if cmd == 'bars' or cmd == 'trial' then
+        if not settings then return log('Please log in first.') end
+        if args[2] then
+            if args[2] ~= 'on' and args[2] ~= 'off' then return log('Use //lm bars on or //lm bars off.') end
+            local enable = args[2] == 'on'
+            if enable ~= bars_enabled() then
+                settings.gauge_trial = enable
+                config.save(settings)
+                gauges = Gauges.new()
+                floors:clear_advisories()
+                floors.next_tick = 0
+                if current_area then update_display() end
+            end
+        end
+        log('Bar advisory: ' .. (bars_enabled() and 'ON' or 'OFF') .. '.')
+    elseif cmd == 'full' and args[2] then
+        if args[2] ~= 'on' and args[2] ~= 'off' then return log('Use //lm full on or //lm full off.') end
+        if not settings then return log('Please log in first.') end
+        settings.full_alert = args[2] == 'on'
+        config.save(settings)
+        log('Full Data chat and sound: ' .. args[2]:upper() .. '. HUD unchanged.')
+    elseif cmd == 'status' or cmd == 'full' then
+        if not group_enabled then return log('Group floor tracking is OFF. Use //lm group on to enable it.') end
+        if not current_area then return log('Group floor tracking is active in Temenos and Apollyon.') end
+        poll_floors()
+        log_collection(cmd == 'full')
+        if cmd == 'full' then
+            if not floors.full then log('No group collection active.') end
+            return
+        end
+        local s = floors.status
+        if not s then
+            log('No group floor active. Use //lm floor SE2 (or the current floor) after a mid-floor reload.')
+            return
+        end
+        log(('%s Data %d/%d%s'):format(s.floor, s.count, s.total,
+            s.ready and ' - ALL READY!' or (s.count == s.total and ' - Confirming...' or '')))
+        if s.provisional then log('Bars complete. Waiting for individual Data confirmations.') end
+        for _, row in ipairs({{'Missing', s.missing}, {'Unknown', s.unknown}}) do
+            if #row[2] > 0 then log(row[1] .. ': ' .. table.concat(row[2], ', ')) end
+        end
+    elseif cmd == 'floor' then
+        if not group_enabled then return log('Use //lm group on to enable group floor tracking.') end
+        poll_floors()
+        if floors:select_floor(args[2] or '') then
+            gauges = Gauges.new()
+            poll_floors()
+            update_display()
+        else
+            log('Use a floor in your current area, e.g. //lm floor SE2')
+        end
+    elseif cmd == 'regroup' then
+        gauges = Gauges.new()
+        floors:regroup()
+        if group_enabled and current_area then
+            check_icon:hide()
+            poll_floors()
+            update_display()
+        end
+        log('Rechecking the current party/alliance.')
+    elseif cmd == 'group' then
+        if (args[2] == 'on' or args[2] == 'off') and group_enabled ~= (args[2] == 'on') then
+            group_enabled = args[2] == 'on'
+            floors:reset(current_area)
+            check_icon:hide()
+            update_display()
+        end
+        log('Group floor tracking: ' .. (group_enabled and 'ON' or 'OFF'))
+    elseif cmd:contains('sync') then
         local chestdata = T(settings.limbus_chest_order):tovstring()
         chestdata = chestdata:gsub('%s+', '')
         windower.send_ipc_message('sync_limbus_chests '..chestdata)
